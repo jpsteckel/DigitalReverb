@@ -17,6 +17,9 @@ void UAC_DeInit(void);
 /* Returns true after either playback or capture alternate interface is active. */
 bool UAC_IsStreamActive(void);
 
+/* Returns true only while both playback and capture interfaces are active. */
+bool UAC_AreBothStreamsActive(void);
+
 /* Call/dispatch this from OTG_FS_IRQHandler, or leave OTG_FS_IRQHandler in UAC.c. */
 void UAC_IRQHandler(void);
 

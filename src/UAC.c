@@ -641,6 +641,11 @@ bool UAC_IsStreamActive(void)
     return uac_out_active || uac_in_active;
 }
 
+bool UAC_AreBothStreamsActive(void)
+{
+    return uac_out_active && uac_in_active;
+}
+
 void UAC_DeInit(void)
 {
     NVIC_DisableIRQ(OTG_FS_IRQn);

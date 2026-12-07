@@ -12,7 +12,7 @@ from scipy.signal import resample_poly
 DEVICE_KEYWORD = "STM32 Reverb HIL"  # Matches iProduct string in your USB descriptor
 SAMPLE_RATE = 48000
 BLOCK_SIZE = 1024                    # Samples per callback (~21.3 ms)
-TAIL_SECONDS = 2
+TAIL_SECONDS = 5
 
 wav_path = Path("./Kick.wav")
 output_path = Path("./returned_audio.wav")
