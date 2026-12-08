@@ -14,7 +14,7 @@ SAMPLE_RATE = 48000
 BLOCK_SIZE = 1024                    # Samples per callback (~21.3 ms)
 TAIL_SECONDS = 5
 
-wav_path = Path("./Metal_Click.wav")
+wav_path = Path("../Audio_tests/Dry/Metal_Click.wav")
 output_path = Path("./returned_audio.wav")
 
 
