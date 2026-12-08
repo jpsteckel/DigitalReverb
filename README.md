@@ -15,7 +15,7 @@ Here's a basic summary of my constraints
 ### The basics
 The reverb works on the principle of a feedback delay.
 
-![Example of feedback delay](Images\Delay-line_block_diagram.png))
+![Example of feedback delay](Images/Delay-line_block_diagram.png))
 
 Where the delayed signal is multiplied by some gain and fed back into the main signal, causing an echo effect. Real-life room reverb is really the same as an echo, but with many more diffused echos at effectively random delays.
 
@@ -23,7 +23,7 @@ To emulate that effect, we use multi-channel delays. Here, I am using 4 channels
 
 The different delay times selected are mutually prime numbers, so that their multiples overlap as little as possible.
 
-![Mutually prime numbers](Images\Simulated_4-channel_mutual_primes.png)
+![Mutually prime numbers](Images/Simulated_4-channel_mutual_primes.png)
 Delay values represented in Desmos
 
 Here, the x axis is in samples and the y axis is in % decay (from the original signal), with a decay gain of 90%. Each spike is an echo, and each color represents a channel.
