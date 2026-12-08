@@ -52,17 +52,13 @@ int main(void)
 {
     uint32_t echo_delay_pairs_left[CHANNELS] = {1447, 1721, 2039, 2417};
     uint32_t echo_delay_pairs_right[CHANNELS] = {1459, 1733, 2053, 2437};
-    static int32_t channel_echo_buffer_left[CHANNELS][ECHO_CHUNK_PAIRS];
-    static int32_t channel_echo_buffer_right[CHANNELS][ECHO_CHUNK_PAIRS];
-    static int32_t echo_buffer_left[ECHO_CHUNK_PAIRS];
-    static int32_t echo_buffer_right[ECHO_CHUNK_PAIRS];
     static int32_t input_buffer[ECHO_CHUNK_PAIRS * 2U];
     static int32_t output_buffer[ECHO_CHUNK_PAIRS * 2U];
     static int32_t silence_buffer[ECHO_CHUNK_PAIRS * 2U];
     int32_t *echo_ring_left[CHANNELS] = {NULL};
     int32_t *echo_ring_right[CHANNELS] = {NULL};
-    uint32_t ring_write_left[CHANNELS] = {0U, 0U, 0U, 0U};
-    uint32_t ring_write_right[CHANNELS] = {0U, 0U, 0U, 0U};
+    uint32_t ring_write_left[CHANNELS] = {0U};
+    uint32_t ring_write_right[CHANNELS] = {0U};
 
     bool streams_were_active = false;
     bool output_prefilled = false;
@@ -134,67 +130,66 @@ int main(void)
         uint32_t read = UAC_ReadInputSamples(input_buffer, readable);
         if (read != 0U)
         {
-            for (uint32_t i = 0U; i < read; i++)
-            {
-                echo_buffer_left[i] = input_buffer[i * 2U];
-                echo_buffer_right[i] = input_buffer[i * 2U + 1U];
-            }
-
+            uint32_t ring_index_left[CHANNELS];
+            uint32_t ring_index_right[CHANNELS];
             for (uint32_t ch = 0U; ch < CHANNELS; ch++)
             {
-                uint32_t ring_index_left = ring_write_left[ch];
-                uint32_t ring_index_right = ring_write_right[ch];
-                for (uint32_t i = 0U; i < read; i++)
+                ring_index_left[ch] = ring_write_left[ch];
+                ring_index_right[ch] = ring_write_right[ch];
+            }
+
+            for (uint32_t i = 0U; i < read; i++)
+            {
+                int32_t dry_left = input_buffer[i * 2U];
+                int32_t dry_right = input_buffer[i * 2U + 1U];
+                int32_t wet_left = 0;
+                int32_t wet_right = 0;
+
+                for (uint32_t ch = 0U; ch < CHANNELS; ch++)
                 {
-                    int32_t delayed_left = echo_ring_left[ch][ring_index_left];
-                    int32_t delayed_right = echo_ring_right[ch][ring_index_right];
+                    uint32_t left_index = ring_index_left[ch];
+                    uint32_t right_index = ring_index_right[ch];
+                    int32_t delayed_left = echo_ring_left[ch][left_index];
+                    int32_t delayed_right = echo_ring_right[ch][right_index];
 
                     int64_t feedback_left =
                         ((int64_t)delayed_left * DECAY_GAIN_Q15) / 32768;
                     int64_t feedback_right =
                         ((int64_t)delayed_right * DECAY_GAIN_Q15) / 32768;
 
-                    echo_ring_left[ch][ring_index_left] = saturate_to_s24(
-                        (int64_t)echo_buffer_left[i] + feedback_left);
-                    echo_ring_right[ch][ring_index_right] = saturate_to_s24(
-                        (int64_t)echo_buffer_right[i] + feedback_right);
+                    echo_ring_left[ch][left_index] = saturate_to_s24(
+                        (int64_t)dry_left + feedback_left);
+                    echo_ring_right[ch][right_index] = saturate_to_s24(
+                        (int64_t)dry_right + feedback_right);
 
-                    channel_echo_buffer_left[ch][i] = delayed_left;
-                    channel_echo_buffer_right[ch][i] = delayed_right;
+                    wet_left += delayed_left;
+                    wet_right += delayed_right;
 
-                    ring_index_left++;
-                    if (ring_index_left == echo_delay_pairs_left[ch])
+                    left_index++;
+                    if (left_index == echo_delay_pairs_left[ch])
                     {
-                        ring_index_left = 0U;
+                        left_index = 0U;
                     }
-                    ring_index_right++;
-                    if (ring_index_right == echo_delay_pairs_right[ch])
+                    right_index++;
+                    if (right_index == echo_delay_pairs_right[ch])
                     {
-                        ring_index_right = 0U;
+                        right_index = 0U;
                     }
+                    ring_index_left[ch] = left_index;
+                    ring_index_right[ch] = right_index;
                 }
-                ring_write_left[ch] = ring_index_left;
-                ring_write_right[ch] = ring_index_right;
+
+                wet_left >>= (CHANNELS == 4U) ? 2U : 1U;
+                wet_right >>= (CHANNELS == 4U) ? 2U : 1U;
+
+                output_buffer[i * 2U] = (dry_left * 3 + wet_left * 2) >> 2;
+                output_buffer[i * 2U + 1U] = (dry_right * 3 + wet_right * 2) >> 2;
             }
 
-            for (uint32_t i = 0U; i < read; i++)
+            for (uint32_t ch = 0U; ch < CHANNELS; ch++)
             {
-                // Scale each comb output by 1/CHANNELS (>> 2 for 4 channels) and apply wet/dry mix
-                int64_t wet_left = 0;
-                int64_t wet_right = 0;
-                for (uint32_t ch = 0U; ch < CHANNELS; ch++)
-                {
-                    wet_left += channel_echo_buffer_left[ch][i];
-                    wet_right += channel_echo_buffer_right[ch][i];
-                }
-                wet_left >>= 2; // Divide by 4 (CHANNELS)
-                wet_right >>= 2;
-
-                // Example: 75% Dry + 50% Wet (adjust gains in Q15)
-                echo_buffer_left[i] = (int32_t)(((int64_t)echo_buffer_left[i] * 24576 + wet_left * 16384) >> 15);
-                echo_buffer_right[i] = (int32_t)(((int64_t)echo_buffer_right[i] * 24576 + wet_right * 16384) >> 15);
-                output_buffer[i * 2U] = echo_buffer_left[i];
-                output_buffer[i * 2U + 1U] = echo_buffer_right[i];
+                ring_write_left[ch] = ring_index_left[ch];
+                ring_write_right[ch] = ring_index_right[ch];
             }
 
             uint32_t written = 0U;
