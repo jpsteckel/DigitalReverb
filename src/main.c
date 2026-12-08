@@ -12,7 +12,7 @@
 #define OUTPUT_STARTUP_PREFILL_PAIRS 480U
 
 #define DELAY_MS WWDG_CFR_W_4
-#define DECAY_GAIN_Q15 14746 /* 0.45 in Q15 fixed-point */
+#define DECAY_GAIN_Q15 29492 /* 0.9 in Q15 fixed-point */
 #define SAMPLE_RATE 48000U
 #define AUDIO_SAMPLE_MAX 8388607
 #define AUDIO_SAMPLE_MIN (-8388608)
