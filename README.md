@@ -21,6 +21,8 @@ Where the delayed signal is multiplied by some gain and fed back into the main s
 
 To emulate that effect, we use multi-channel delays. Here, I am using 4 channels due to processing time constraints on the microprocessor. Each channel is delayed by a different number of samples.
 
+### Feedback Delay Network
+
 The different delay times selected are mutually prime numbers, so that their multiples overlap as little as possible.
 
 ![Mutually prime numbers](Images/Simulated_4-channel_mutual_primes.png)
@@ -35,9 +37,27 @@ The output of the channels is then combined, divided by the number of channels, 
 Here is the audio output with these exact parameters:
 ![4-channel audio signal](Images/click_4-channel_d90.png)
 
-The problem is that you still hear discrete echos using this method. The next step is to implement a multi-channel all-pass filter to acheive diffusion. The basic principle of this is to get out the same total amount of "energy" over time as you put into the filter, without changing its spectrum. Using this method, you can get many more echos without increasing volume. In the end, many diffusion steps will need to be combined, so you are sacrificing some latency.
+### Diffusion
 
-I will be using a Hadamar matrix, which is an energy-preserving matrix where the input channels are spread across all channels, some flipped in polarity, scaled by a factor, and then shuffled. This matrix is the basis for each diffusion step.
+The problem is that you still hear discrete echos using this method. The next step is to implement a multi-channel all-pass filter to acheive diffusion. The goal is to get out the same total amount of "energy" over time as you put into the filter, without changing its spectrum, while diffusing the signal over time.
+
+Each diffusion works like this:
+- The four channels are delayed by different numbers of samples determined by mutual primes *(note: these delay times are much less than that of the main FDN loop)*
+- The delayed channels are inverted and shuffled
+- The shuffled signal is multiplied by a Hadamard matrix, a type of energy-preserving matrix that is used to spread the delayed signals accross the channels.
+
+I combined two of these diffusion steps in series (3 caused processing time issues), resulting in a diffused audio signal in each channel with minimal coloration.
+
+My reverb sends the signal through 2 steps of diffusion, and then runs the diffuse signal through the feedback delay network. This causes the diffuse echos to overlap, much like they would in a real room.
+
+Here is a dry guitar signal (synthesized), and its resulting HIL test output (USB Audio Class):
+<video controls src="Audio_tests/guitar_example.mp4"></video>
+
+My final addition to the reverb was a single-pole low-pass filter in the feedback loop with a cuttoff of 8kHz. I added this to prevent high-frequency noise buildup. As you can hear (if the audio works in github's markdown renderer), the guitar audio, especially the strum, has a long, gently decaying tail added to it. For the above example, I'm using a 1x multiplier on the dry signal summed with a 1.5x multiplier on the wet. The next step is to introduce ADC inputs and tunable parameters.
+
+## Implementing Analog Inputs
+
+To be continued... 12/10/2026
 
 ## Thanks for checking this project out!
 

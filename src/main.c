@@ -11,7 +11,7 @@
 #define OUTPUT_STARTUP_PREFILL_PAIRS 480U
 
 #define DELAY_MS WWDG_CFR_W_4
-#define DECAY_GAIN_Q15 31785 /* 0.97 in Q15 fixed-point */
+#define DECAY_GAIN_Q15 31785     /* 0.97 in Q15 fixed-point */
 #define FDN_DAMP_ALPHA_Q15 21269 /* 8 kHz one-pole cutoff at 48 kHz sample rate */
 #define SAMPLE_RATE 48000U
 #define AUDIO_SAMPLE_MAX 8388607
@@ -196,10 +196,7 @@ int main(void)
             diffusion_ring[j][i] = malloc(diffusion_delay[j][i] * sizeof(*diffusion_ring[j][i]));
             if (diffusion_ring[j][i] == NULL)
             {
-                for (uint32_t d = 0U; d <= j; d++)
-                {
-                    free(diffusion_ring[j][i]);
-                }
+                free(diffusion_ring[j][i]);
                 return 1;
             }
         }
@@ -347,15 +344,11 @@ int main(void)
                         (int64_t)delayed_left - fdn_lp_state_left[ch];
                     int64_t difference_right =
                         (int64_t)delayed_right - fdn_lp_state_right[ch];
-                    fdn_lp_state_left[ch] += (int32_t)(
-                        (difference_left * FDN_DAMP_ALPHA_Q15) >> 15);
-                    fdn_lp_state_right[ch] += (int32_t)(
-                        (difference_right * FDN_DAMP_ALPHA_Q15) >> 15);
+                    fdn_lp_state_left[ch] += (int32_t)((difference_left * FDN_DAMP_ALPHA_Q15) >> 15);
+                    fdn_lp_state_right[ch] += (int32_t)((difference_right * FDN_DAMP_ALPHA_Q15) >> 15);
 
-                    int32_t feedback_left = (int32_t)(
-                        ((int64_t)fdn_lp_state_left[ch] * DECAY_GAIN_Q15) >> 15);
-                    int32_t feedback_right = (int32_t)(
-                        ((int64_t)fdn_lp_state_right[ch] * DECAY_GAIN_Q15) >> 15);
+                    int32_t feedback_left = (int32_t)(((int64_t)fdn_lp_state_left[ch] * DECAY_GAIN_Q15) >> 15);
+                    int32_t feedback_right = (int32_t)(((int64_t)fdn_lp_state_right[ch] * DECAY_GAIN_Q15) >> 15);
 
                     echo_ring_left[ch][left_index] = saturate_to_s24(
                         (int32_t)vec[ch] + feedback_left);
