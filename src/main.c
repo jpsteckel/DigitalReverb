@@ -7,8 +7,8 @@
 #include <stdbool.h>
 #include <string.h>
 
-#define ECHO_CHUNK_PAIRS 128U
-#define OUTPUT_STARTUP_PREFILL_PAIRS 480U
+#define ECHO_CHUNK_SAMPLES 128U
+#define OUTPUT_STARTUP_PREFILL_SAMPLES 480U
 
 #define DELAY_MS WWDG_CFR_W_4
 #define DECAY_GAIN_Q15 31785     /* 0.97 in Q15 fixed-point */
@@ -20,12 +20,22 @@
 #define CLOCK_CONFIG_TIMEOUT 1000000U
 #define TARGET_CORE_CLOCK_HZ 416000000U
 
+/* ADC - PC2 for room size */
+#define ROOM_PIN 2
+#define ANALOG_PORT GPIOC
+#define ADC_CHANNEL 12 // ADC Channel for PC2
+#define ADC_SAMPLES 16 // Number of samples for averaging
+#define ADC_MAX_VALUE 4095U
+#define ROOM_SIZE_Q12_MIN 2048U
+#define ROOM_SIZE_Q12_MAX 4096U
+#define ROOM_SIZE_Q12_STEP 64U
+#define ROOM_SIZE_STEPS ((ROOM_SIZE_Q12_MAX - ROOM_SIZE_Q12_MIN) / ROOM_SIZE_Q12_STEP)
+
 #define CHANNELS 4U
-#define DIFFUSION_STEPS 2U
+#define DIFFUSION_STEPS 3U
 
 static volatile uint32_t systick_ms = 0;
-static int32_t fdn_lp_state_left[CHANNELS];
-static int32_t fdn_lp_state_right[CHANNELS];
+static int32_t fdn_lp_state[CHANNELS];
 
 static int32_t saturate_to_s24(int32_t sample)
 {
@@ -38,6 +48,33 @@ static int32_t saturate_to_s24(int32_t sample)
         return AUDIO_SAMPLE_MIN;
     }
     return (int32_t)sample;
+}
+
+static bool is_prime(uint32_t n)
+{
+    if (n < 2U)
+        return false;
+    if ((n & 1U) == 0U)
+        return (n == 2U);
+    for (uint32_t d = 3U; (d * d) <= n; d += 2U)
+    {
+        if ((n % d) == 0U)
+            return false;
+    }
+    return true;
+}
+
+static uint32_t next_prime(uint32_t n)
+{
+    if (n <= 2U)
+        return 2U;
+    if ((n & 1U) == 0U)
+        n++;
+    while (!is_prime(n))
+    {
+        n += 2U;
+    }
+    return n;
 }
 
 /* Stored in Flash (.rodata) -> 0 bytes of RAM used */
@@ -63,6 +100,13 @@ static bool wait_for_clock_value(volatile uint32_t *reg, uint32_t mask, uint32_t
         }
     }
     return true;
+}
+
+static uint32_t room_size_from_adc(uint32_t adc_value)
+{
+    adc_value = MIN(adc_value, ADC_MAX_VALUE);
+    uint32_t step = (adc_value * ROOM_SIZE_STEPS + (ADC_MAX_VALUE / 2U)) / ADC_MAX_VALUE;
+    return ROOM_SIZE_Q12_MIN + (step * ROOM_SIZE_Q12_STEP);
 }
 
 static bool sys_init(void)
@@ -127,7 +171,54 @@ static bool sys_init(void)
     }
 
     SystemCoreClockUpdate();
-    return SystemCoreClock == TARGET_CORE_CLOCK_HZ;
+    if (SystemCoreClock != TARGET_CORE_CLOCK_HZ)
+    {
+        return false;
+    }
+
+    RCC->AHB4ENR |= RCC_AHB4ENR_GPIOCEN | RCC_AHB4ENR_ADC3EN;
+    ANALOG_PORT->MODER = (ANALOG_PORT->MODER & ~(3U << (ROOM_PIN * 2U))) |
+                         (3U << (ROOM_PIN * 2U));
+    ANALOG_PORT->PUPDR &= ~(3U << (ROOM_PIN * 2U));
+
+    ADC3_COMMON->CCR = (ADC3_COMMON->CCR & ~ADC_CCR_CKMODE) |
+                       ADC_CCR_CKMODE_0 | ADC_CCR_CKMODE_1;
+    ADC3->CR = ADC_CR_ADVREGEN;
+    for (volatile uint32_t delay = 0U; delay < 10000U; delay++)
+    {
+    }
+    ADC3->CR |= ADC_CR_ADCAL;
+    if (!wait_for_clock_value(&ADC3->CR, ADC_CR_ADCAL, 0U))
+    {
+        return false;
+    }
+
+    ADC3->CFGR = (ADC3->CFGR & ~ADC_CFGR_RES) | ADC_CFGR_RES_1;
+    ADC3->SQR1 = (ADC3->SQR1 & ~(ADC_SQR1_L | ADC_SQR1_SQ1)) |
+                 (ADC_CHANNEL << ADC_SQR1_SQ1_Pos);
+    ADC3->SMPR2 = (ADC3->SMPR2 & ~ADC_SMPR2_SMP12) |
+                  ADC_SMPR2_SMP12_0 | ADC_SMPR2_SMP12_2;
+    ADC3->ISR = ADC_ISR_ADRDY;
+    ADC3->CR |= ADC_CR_ADEN;
+    if (!wait_for_clock_value(&ADC3->ISR, ADC_ISR_ADRDY, ADC_ISR_ADRDY))
+    {
+        return false;
+    }
+
+    RCC->APB1LENR |= RCC_APB1LENR_TIM5EN;
+    /* TIM5 runs at 104 MHz: 10 kHz counter, 2 Hz update rate. */
+    TIM5->CR1 = 0U;
+    TIM5->PSC = 10399;
+    TIM5->ARR = 19999;
+    TIM5->EGR = TIM_EGR_UG;
+    TIM5->SR = (uint32_t)~TIM_SR_UIF;
+    TIM5->DIER = TIM_DIER_UIE;
+    NVIC_SetPriority(TIM5_IRQn, 6U);
+    NVIC_ClearPendingIRQ(TIM5_IRQn);
+    NVIC_EnableIRQ(TIM5_IRQn);
+    TIM5->CR1 = TIM_CR1_CEN;
+
+    return true;
 }
 
 static bool sys_fallback_to_hsi(void)
@@ -151,45 +242,55 @@ static bool sys_fallback_to_hsi(void)
     return SystemCoreClock == 64000000U;
 }
 
+static volatile bool knob_meas_due = false;
+
+void TIM5_IRQHandler(void)
+{
+    if ((TIM5->SR & TIM_SR_UIF) != 0U)
+    {
+        TIM5->SR = (uint32_t)~TIM_SR_UIF;
+        knob_meas_due = true;
+    }
+}
+
 int main(void)
 {
-    uint32_t echo_delay_pairs_left[CHANNELS] = {1447, 1721, 2039, 2417};
-    uint32_t echo_delay_pairs_right[CHANNELS] = {1459, 1733, 2053, 2437};
+    uint32_t echo_delay_samples[CHANNELS] = {1447, 1721, 2039, 2417};
     uint16_t diffusion_delay[DIFFUSION_STEPS][CHANNELS] = {
         {71, 107, 139, 173},
         {211, 263, 317, 379},
         {431, 509, 587, 661}};
-    static int32_t input_buffer[ECHO_CHUNK_PAIRS * 2U];
-    static int32_t output_buffer[ECHO_CHUNK_PAIRS * 2U];
-    static int32_t silence_buffer[ECHO_CHUNK_PAIRS * 2U];
-    int32_t *echo_ring_left[CHANNELS] = {NULL};
-    int32_t *echo_ring_right[CHANNELS] = {NULL};
-    uint32_t ring_write_left[CHANNELS] = {0U};
-    uint32_t ring_write_right[CHANNELS] = {0U};
+    static int32_t input_buffer[ECHO_CHUNK_SAMPLES];
+    static int32_t output_buffer[ECHO_CHUNK_SAMPLES];
+    static int32_t silence_buffer[ECHO_CHUNK_SAMPLES];
+    int32_t *echo_ring[CHANNELS] = {NULL};
+    uint32_t echo_ring_length[CHANNELS] = {0U};
+    uint32_t ring_write[CHANNELS] = {0U};
     int32_t *diffusion_ring[DIFFUSION_STEPS][CHANNELS] = {NULL};
     bool streams_were_active = false;
     bool output_prefilled = false;
 
-    if (!sys_init() && !sys_fallback_to_hsi())
+    if (!sys_init())
     {
-        return 1;
+        if (SystemCoreClock == TARGET_CORE_CLOCK_HZ || !sys_fallback_to_hsi())
+        {
+            return 1;
+        }
     }
 
     /* SETUP */
-    /* Can this be done quicker? Maybe. */
     for (uint32_t i = 0U; i < CHANNELS; i++)
     {
-        echo_ring_left[i] = malloc(echo_delay_pairs_left[i] * sizeof(*echo_ring_left[i]));
-        echo_ring_right[i] = malloc(echo_delay_pairs_right[i] * sizeof(*echo_ring_right[i]));
-        if (echo_ring_left[i] == NULL || echo_ring_right[i] == NULL)
+        echo_ring[i] = malloc(echo_delay_samples[i] * sizeof(*echo_ring[i]));
+        if (echo_ring[i] == NULL)
         {
             for (uint32_t j = 0U; j <= i; j++)
             {
-                free(echo_ring_left[j]);
-                free(echo_ring_right[j]);
+                free(echo_ring[j]);
             }
             return 1;
         }
+        echo_ring_length[i] = echo_delay_samples[i];
 
         for (uint32_t j = 0U; j < DIFFUSION_STEPS; j++)
         {
@@ -200,22 +301,53 @@ int main(void)
                 return 1;
             }
         }
-        memset(echo_ring_left[i], 0, echo_delay_pairs_left[i] * sizeof(*echo_ring_left[i]));
-        memset(echo_ring_right[i], 0, echo_delay_pairs_right[i] * sizeof(*echo_ring_right[i]));
+        memset(echo_ring[i], 0, echo_delay_samples[i] * sizeof(*echo_ring[i]));
 
         for (uint32_t j = 0U; j < DIFFUSION_STEPS; j++)
         {
             memset(diffusion_ring[j][i], 0, diffusion_delay[j][i] * sizeof(*diffusion_ring[j][i]));
         }
 
-        ring_write_left[i] = 0U;
-        ring_write_right[i] = 0U;
+        ring_write[i] = 0U;
     }
 
     UAC_Init();
 
+    uint32_t last_room_size = 1U << 12;
+
     while (1)
     {
+        if (knob_meas_due)
+        {
+            knob_meas_due = false;
+            uint32_t room_total = 0;
+            for (uint32_t i = 0U; i < ADC_SAMPLES; i++)
+            {
+                ADC3->ISR = ADC_ISR_EOC;
+                ADC3->CR |= ADC_CR_ADSTART;
+                if (!wait_for_clock_value(&ADC3->ISR, ADC_ISR_EOC, ADC_ISR_EOC))
+                {
+                    return 1;
+                }
+                room_total += ADC3->DR;
+            }
+            uint32_t new_room_size = room_size_from_adc(room_total / ADC_SAMPLES);
+
+            if (new_room_size != last_room_size)
+            {
+                for (uint32_t ch = 0U; ch < CHANNELS; ch++)
+                {
+                    echo_ring_length[ch] = next_prime(
+                        (uint32_t)(((uint64_t)echo_delay_samples[ch] * new_room_size) >> 12));
+                    // Clear full capacity so later length increases cannot expose stale samples.
+                    memset(echo_ring[ch], 0,
+                           echo_delay_samples[ch] * sizeof(*echo_ring[ch]));
+                    ring_write[ch] = 0U;
+                }
+                memset(fdn_lp_state, 0, sizeof(fdn_lp_state));
+                last_room_size = new_room_size;
+            }
+        }
         if (!UAC_AreBothStreamsActive())
         {
             if (streams_were_active)
@@ -232,10 +364,10 @@ int main(void)
         if (!output_prefilled)
         {
             uint32_t prefilled = 0U;
-            while (prefilled < OUTPUT_STARTUP_PREFILL_PAIRS)
+            while (prefilled < OUTPUT_STARTUP_PREFILL_SAMPLES)
             {
-                uint32_t remaining = OUTPUT_STARTUP_PREFILL_PAIRS - prefilled;
-                uint32_t chunk = MIN(remaining, ECHO_CHUNK_PAIRS);
+                uint32_t remaining = OUTPUT_STARTUP_PREFILL_SAMPLES - prefilled;
+                uint32_t chunk = MIN(remaining, ECHO_CHUNK_SAMPLES);
                 uint32_t accepted = UAC_WriteOutputSamples(silence_buffer, chunk);
                 if (accepted == 0U)
                 {
@@ -254,33 +386,25 @@ int main(void)
             continue;
         }
 
-        uint32_t readable = MIN(available, ECHO_CHUNK_PAIRS);
-
-        /* "Why am I not using functions or structs?", you may ask.
-        I've tried and I just can't get the processing time down enough to not get packet underflow.
-        This makes it way harder for you to read but it makes me understand it better and it costs less on the CPU.
-        */
+        uint32_t readable = MIN(available, ECHO_CHUNK_SAMPLES);
 
         uint32_t read = UAC_ReadInputSamples(input_buffer, readable);
         if (read != 0U)
         {
-            uint32_t ring_index_left[CHANNELS];
-            uint32_t ring_index_right[CHANNELS];
+            uint32_t ring_index[CHANNELS];
 
             for (uint32_t ch = 0U; ch < CHANNELS; ch++)
             {
-                ring_index_left[ch] = ring_write_left[ch];
-                ring_index_right[ch] = ring_write_right[ch];
+                ring_index[ch] = ring_write[ch];
             }
 
             for (uint32_t i = 0U; i < read; i++)
             {
-                int32_t dry_l = input_buffer[i * 2U];
-                int32_t dry_r = input_buffer[i * 2U + 1];
+                int32_t dry = input_buffer[i];
 
                 /* DIFFUSION STEPS - REDUCE NUMBER IF PACKET UNDERFLOW OR LATENCY*/
                 static uint32_t diffusion_idx[DIFFUSION_STEPS][CHANNELS];
-                int32_t vec[CHANNELS] = {dry_l, dry_r, dry_l, dry_r};
+                int32_t vec[CHANNELS] = {dry, dry, dry, dry};
 
                 for (uint32_t s = 0U; s < DIFFUSION_STEPS; s++)
                 {
@@ -329,60 +453,39 @@ int main(void)
                     vec[3] = (a1 - a3) >> 2;
                 }
 
-                int32_t wet_left = 0;
-                int32_t wet_right = 0;
+                int32_t wet = 0;
 
                 for (uint32_t ch = 0U; ch < CHANNELS; ch++)
                 {
                     /* Feedback Delay Network */
-                    uint32_t left_index = ring_index_left[ch];
-                    uint32_t right_index = ring_index_right[ch];
-                    int32_t delayed_left = echo_ring_left[ch][left_index];
-                    int32_t delayed_right = echo_ring_right[ch][right_index];
+                    uint32_t index = ring_index[ch];
+                    int32_t delayed = echo_ring[ch][index];
 
-                    int64_t difference_left =
-                        (int64_t)delayed_left - fdn_lp_state_left[ch];
-                    int64_t difference_right =
-                        (int64_t)delayed_right - fdn_lp_state_right[ch];
-                    fdn_lp_state_left[ch] += (int32_t)((difference_left * FDN_DAMP_ALPHA_Q15) >> 15);
-                    fdn_lp_state_right[ch] += (int32_t)((difference_right * FDN_DAMP_ALPHA_Q15) >> 15);
+                    int64_t difference = (int64_t)delayed - fdn_lp_state[ch];
+                    fdn_lp_state[ch] += (int32_t)((difference * FDN_DAMP_ALPHA_Q15) >> 15);
 
-                    int32_t feedback_left = (int32_t)(((int64_t)fdn_lp_state_left[ch] * DECAY_GAIN_Q15) >> 15);
-                    int32_t feedback_right = (int32_t)(((int64_t)fdn_lp_state_right[ch] * DECAY_GAIN_Q15) >> 15);
+                    int32_t feedback = (int32_t)(((int64_t)fdn_lp_state[ch] * DECAY_GAIN_Q15) >> 15);
 
-                    echo_ring_left[ch][left_index] = saturate_to_s24(
-                        (int32_t)vec[ch] + feedback_left);
-                    echo_ring_right[ch][right_index] = saturate_to_s24(
-                        (int32_t)vec[ch] + feedback_right);
+                    echo_ring[ch][index] = saturate_to_s24((int32_t)vec[ch] + feedback);
 
-                    wet_left += delayed_left;
-                    wet_right += delayed_right;
+                    wet += delayed;
 
-                    left_index++;
-                    if (left_index == echo_delay_pairs_left[ch])
+                    index++;
+                    if (index == echo_ring_length[ch])
                     {
-                        left_index = 0U;
+                        index = 0U;
                     }
-                    right_index++;
-                    if (right_index == echo_delay_pairs_right[ch])
-                    {
-                        right_index = 0U;
-                    }
-                    ring_index_left[ch] = left_index;
-                    ring_index_right[ch] = right_index;
+                    ring_index[ch] = index;
                 }
 
-                wet_left >>= (CHANNELS == 4U) ? 2U : 1U;
-                wet_right >>= (CHANNELS == 4U) ? 2U : 1U;
+                wet >>= 2U;
 
-                output_buffer[i * 2U] = (dry_l * 4 + wet_left * 6) >> 2;
-                output_buffer[i * 2U + 1U] = (dry_r * 4 + wet_right * 6) >> 2;
+                output_buffer[i] = (dry * 4 + wet * 6) >> 2;
             }
 
             for (uint32_t ch = 0U; ch < CHANNELS; ch++)
             {
-                ring_write_left[ch] = ring_index_left[ch];
-                ring_write_right[ch] = ring_index_right[ch];
+                ring_write[ch] = ring_index[ch];
             }
 
             uint32_t written = 0U;
@@ -390,7 +493,7 @@ int main(void)
             {
                 uint32_t remaining = read - written;
                 uint32_t accepted = UAC_WriteOutputSamples(
-                    &output_buffer[written * 2U], remaining);
+                    &output_buffer[written], remaining);
                 if (accepted == 0U)
                 {
                     __NOP();

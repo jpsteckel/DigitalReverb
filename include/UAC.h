@@ -24,17 +24,16 @@ bool UAC_AreBothStreamsActive(void);
 void UAC_IRQHandler(void);
 
 /*
- * Audio format is 24-bit-significant signed 32-bit stereo pairs:
- * dst[i*2] = left, dst[i*2+1] = right.
+ * Audio format is 24-bit-significant signed 32-bit mono samples.
  *
  * AvailableInputSamples: PC playback samples waiting for the DSP.
  * ReadInputSamples: consume PC -> STM32 playback data.
  * WriteOutputSamples: submit STM32 -> PC capture data.
- * All counts are stereo sample pairs, not bytes or individual channels.
+ * All counts are mono samples, not bytes.
  */
 uint32_t UAC_AvailableInputSamples(void);
-uint32_t UAC_ReadInputSamples(int32_t *dst_interleaved, uint32_t sample_pairs);
-uint32_t UAC_WriteOutputSamples(const int32_t *src_interleaved, uint32_t sample_pairs);
+uint32_t UAC_ReadInputSamples(int32_t *dst_samples, uint32_t sample_count);
+uint32_t UAC_WriteOutputSamples(const int32_t *src_samples, uint32_t sample_count);
 
 /*
  * Optional weak application callbacks:

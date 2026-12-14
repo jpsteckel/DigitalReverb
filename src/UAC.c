@@ -19,18 +19,18 @@
 #define USB_OUTEP(i)  ((USB_OTG_OUTEndpointTypeDef *)(USB_OTG_FS_PERIPH_BASE + USB_OTG_OUT_ENDPOINT_BASE + ((i) * 0x20U)))
 #define USB_FIFO(i)   (*(__IO uint32_t *)(USB_OTG_FS_PERIPH_BASE + USB_OTG_FIFO_BASE + ((i) * 0x1000U)))
 
-#define UAC_RING_PAIRS 2048U
-#define UAC_OUT_MAX_PACKET_BYTES 294U
-#define UAC_IN_MAX_PACKET_BYTES 294U
+#define UAC_RING_SAMPLES 2048U
+#define UAC_OUT_MAX_PACKET_BYTES 147U
+#define UAC_IN_MAX_PACKET_BYTES 147U
 #define UAC_IN_FRAMES_PER_PACKET 48U
-#define UAC_IN_PACKET_BYTES (UAC_IN_FRAMES_PER_PACKET * 6U)
+#define UAC_IN_PACKET_BYTES (UAC_IN_FRAMES_PER_PACKET * 3U)
 
-static int32_t uac_input_ring[UAC_RING_PAIRS * 2U];
+static int32_t uac_input_ring[UAC_RING_SAMPLES];
 static volatile uint32_t uac_input_head;
 static volatile uint32_t uac_input_tail;
 static volatile uint32_t uac_input_count;
 
-static int32_t uac_output_ring[UAC_RING_PAIRS * 2U];
+static int32_t uac_output_ring[UAC_RING_SAMPLES];
 static volatile uint32_t uac_output_head;
 static volatile uint32_t uac_output_tail;
 static volatile uint32_t uac_output_count;
@@ -153,7 +153,7 @@ const uint8_t UAC_DeviceDescriptor[18] = {
     0x01        // bNumConfigurations: 1 configuration
 };
 
-#define UAC_TOTAL_CONFIG_LEN  193U  // Total byte length of the entire array below
+#define UAC_TOTAL_CONFIG_LEN  192U  // Total byte length of the entire array below
 
 const uint8_t UAC_ConfigDescriptor[UAC_TOTAL_CONFIG_LEN] = {
     /* --- 1. Standard Configuration Descriptor (9 bytes) --- */
@@ -183,7 +183,7 @@ const uint8_t UAC_ConfigDescriptor[UAC_TOTAL_CONFIG_LEN] = {
     0x24,                               // bDescriptorType: CS_INTERFACE (0x24)
     0x01,                               // bDescriptorSubtype: HEADER (0x01)
     0x00, 0x01,                         // bcdADC: UAC 1.00
-    0x3E, 0x00,                         // wTotalLength: 62 bytes (this header + all terminals/units)
+    0x3D, 0x00,                         // wTotalLength: 61 bytes (this header + all terminals/units)
     0x02,                               // bInCollection: 2 AudioStreaming interfaces
     0x01,                               // baInterfaceNr(1): Interface 1 (PC -> STM32)
     0x02,                               // baInterfaceNr(2): Interface 2 (STM32 -> PC)
@@ -195,21 +195,20 @@ const uint8_t UAC_ConfigDescriptor[UAC_TOTAL_CONFIG_LEN] = {
     0x01,                               // bTerminalID: 1
     0x01, 0x01,                         // wTerminalType: USB Streaming (0x0101)
     0x00,                               // bAssocTerminal: None
-    0x02,                               // bNrChannels: 2 (Stereo)
-    0x03, 0x00,                         // wChannelConfig: Left Front (0x01) | Right Front (0x02)
+    0x01,                               // bNrChannels: 1 (Mono)
+    0x04, 0x00,                         // wChannelConfig: Front Center
     0x00,                               // iChannelNames: None
     0x00,                               // iTerminal: None
 
-    /* --- 5. OUT Path: Feature Unit 2 (Mute Control, 10 bytes) --- */
-    0x0A,                               // bLength: 7 + (2 + 1) * 1 = 10
+    /* --- 5. OUT Path: Feature Unit 2 (Mute Control, 9 bytes) --- */
+    0x09,                               // bLength: 7 + (1 + 1) * 1 = 9
     0x24,                               // bDescriptorType: CS_INTERFACE
     0x06,                               // bDescriptorSubtype: FEATURE_UNIT (0x06)
     0x02,                               // bUnitID: 2
     0x01,                               // bSourceID: Connected to Terminal 1
     0x01,                               // bControlSize: 1 byte per channel
     0x01,                               // bmaControls(0) Master: Mute supported (bit 0)
-    0x00,                               // bmaControls(1) Left: None
-    0x00,                               // bmaControls(2) Right: None
+    0x00,                               // bmaControls(1) Mono channel: None
     0x00,                               // iFeature: None
 
     /* --- 6. OUT Path: Output Terminal 3 (Pedal DSP Input, 9 bytes) --- */
@@ -229,8 +228,8 @@ const uint8_t UAC_ConfigDescriptor[UAC_TOTAL_CONFIG_LEN] = {
     0x04,                               // bTerminalID: 4
     0x03, 0x06,                         // wTerminalType: Line Connector (0x0603)
     0x00,                               // bAssocTerminal: None
-    0x02,                               // bNrChannels: 2 (Stereo)
-    0x03, 0x00,                         // wChannelConfig: Left + Right
+    0x01,                               // bNrChannels: 1 (Mono)
+    0x04, 0x00,                         // wChannelConfig: Front Center
     0x00,                               // iChannelNames: None
     0x00,                               // iTerminal: None
 
@@ -269,7 +268,7 @@ const uint8_t UAC_ConfigDescriptor[UAC_TOTAL_CONFIG_LEN] = {
     /* --- 12. Class-Specific Format Type I Descriptor (11 bytes) --- */
     0x0B, 0x24, 0x02,                   // bLength, CS_INTERFACE, FORMAT_TYPE (0x02)
     0x01,                               // bFormatType: FORMAT_TYPE_I (0x01)
-    0x02,                               // bNrChannels: 2 (Stereo)
+    0x01,                               // bNrChannels: 1 (Mono)
     0x03,                               // bSubframeSize: 3 bytes per sample (24-bit packed)
     0x18,                               // bBitResolution: 24 bits
     0x01,                               // bSamFreqType: 1 discrete sample rate
@@ -279,7 +278,7 @@ const uint8_t UAC_ConfigDescriptor[UAC_TOTAL_CONFIG_LEN] = {
     0x09, 0x05,                         // bLength, ENDPOINT (0x05)
     0x01,                               // bEndpointAddress: OUT Endpoint 1 (0x01)
     0x05,                               // bmAttributes: Isochronous (0x01) | Asynchronous (0x04)
-    0x26, 0x01,                         // wMaxPacketSize: 294 bytes (0x0126) = 49 samples * 6 bytes
+    LOBYTE(UAC_OUT_MAX_PACKET_BYTES), HIBYTE(UAC_OUT_MAX_PACKET_BYTES), // 147 bytes = 49 mono samples
     0x01,                               // bInterval: 1 ms (every Full-Speed frame)
     0x00,                               // bRefresh: 0
     0x81,                               // bSynchAddress: Feedback endpoint 0x81
@@ -324,7 +323,7 @@ const uint8_t UAC_ConfigDescriptor[UAC_TOTAL_CONFIG_LEN] = {
     /* --- 19. Class-Specific Format Type I Descriptor (11 bytes) --- */
     0x0B, 0x24, 0x02,                   // bLength, CS_INTERFACE, FORMAT_TYPE
     0x01,                               // bFormatType: FORMAT_TYPE_I
-    0x02,                               // bNrChannels: 2 (Stereo)
+    0x01,                               // bNrChannels: 1 (Mono)
     0x03,                               // bSubframeSize: 3 bytes (24-bit)
     0x18,                               // bBitResolution: 24 bits
     0x01,                               // bSamFreqType: 1 discrete sample rate
@@ -334,7 +333,7 @@ const uint8_t UAC_ConfigDescriptor[UAC_TOTAL_CONFIG_LEN] = {
     0x09, 0x05,                         // bLength, ENDPOINT
     0x82,                               // bEndpointAddress: IN Endpoint 2 (0x82)
     0x05,                               // bmAttributes: Isochronous (0x01) | Asynchronous (0x04)
-    LOBYTE(UAC_IN_MAX_PACKET_BYTES), HIBYTE(UAC_IN_MAX_PACKET_BYTES), // 294-byte maximum; payload is 48 frames
+    LOBYTE(UAC_IN_MAX_PACKET_BYTES), HIBYTE(UAC_IN_MAX_PACKET_BYTES), // 147-byte maximum; payload is 48 frames
     0x01,                               // bInterval: 1 ms
     0x00,                               // bRefresh: 0
     0x00,                               // bSynchAddress: 0
@@ -461,19 +460,15 @@ static void uac_drain_audio_out_fifo(uint32_t byte_count)
         }
     }
 
-    uint32_t complete_frames = copy_bytes / 6U;
+    uint32_t complete_frames = copy_bytes / 3U;
     for (uint32_t frame = 0U; frame < complete_frames; frame++) {
-        if (uac_input_count < UAC_RING_PAIRS) {
-            uint32_t byte_offset = frame * 6U;
-            uint32_t left = (uint32_t)packet[byte_offset] |
-                            ((uint32_t)packet[byte_offset + 1U] << 8U) |
-                            ((uint32_t)packet[byte_offset + 2U] << 16U);
-            uint32_t right = (uint32_t)packet[byte_offset + 3U] |
-                             ((uint32_t)packet[byte_offset + 4U] << 8U) |
-                             ((uint32_t)packet[byte_offset + 5U] << 16U);
-            uac_input_ring[(uac_input_head * 2U)] = uac_mute_state ? 0 : uac_sign_extend24(left);
-            uac_input_ring[(uac_input_head * 2U) + 1U] = uac_mute_state ? 0 : uac_sign_extend24(right);
-            uac_input_head = (uac_input_head + 1U) % UAC_RING_PAIRS;
+        if (uac_input_count < UAC_RING_SAMPLES) {
+            uint32_t byte_offset = frame * 3U;
+            uint32_t sample = (uint32_t)packet[byte_offset] |
+                              ((uint32_t)packet[byte_offset + 1U] << 8U) |
+                              ((uint32_t)packet[byte_offset + 2U] << 16U);
+            uac_input_ring[uac_input_head] = uac_mute_state ? 0 : uac_sign_extend24(sample);
+            uac_input_head = (uac_input_head + 1U) % UAC_RING_SAMPLES;
             uac_input_count++;
         }
     }
@@ -512,20 +507,15 @@ static void uac_fill_audio_in_endpoint(void)
     uint32_t frames = (uac_output_count < UAC_IN_FRAMES_PER_PACKET)
                         ? uac_output_count : UAC_IN_FRAMES_PER_PACKET;
     for (uint32_t frame = 0U; frame < frames; frame++) {
-        int32_t left = uac_output_ring[(uac_output_tail * 2U)];
-        int32_t right = uac_output_ring[(uac_output_tail * 2U) + 1U];
-        uac_output_tail = (uac_output_tail + 1U) % UAC_RING_PAIRS;
+        int32_t sample = uac_output_ring[uac_output_tail];
+        uac_output_tail = (uac_output_tail + 1U) % UAC_RING_SAMPLES;
         uac_output_count--;
 
-        uint32_t left24 = uac_24bit_from_sample(left);
-        uint32_t right24 = uac_24bit_from_sample(right);
-        uint32_t offset = frame * 6U;
-        packet[offset] = (uint8_t)left24;
-        packet[offset + 1U] = (uint8_t)(left24 >> 8U);
-        packet[offset + 2U] = (uint8_t)(left24 >> 16U);
-        packet[offset + 3U] = (uint8_t)right24;
-        packet[offset + 4U] = (uint8_t)(right24 >> 8U);
-        packet[offset + 5U] = (uint8_t)(right24 >> 16U);
+        uint32_t sample24 = uac_24bit_from_sample(sample);
+        uint32_t offset = frame * 3U;
+        packet[offset] = (uint8_t)sample24;
+        packet[offset + 1U] = (uint8_t)(sample24 >> 8U);
+        packet[offset + 2U] = (uint8_t)(sample24 >> 16U);
     }
     uac_arm_in_endpoint(2U, UAC_IN_PACKET_BYTES);
 
@@ -599,37 +589,35 @@ uint32_t UAC_AvailableInputSamples(void)
     return uac_input_count;
 }
 
-uint32_t UAC_ReadInputSamples(int32_t *dst_interleaved, uint32_t sample_pairs)
+uint32_t UAC_ReadInputSamples(int32_t *dst_samples, uint32_t sample_count)
 {
-    if (dst_interleaved == NULL || sample_pairs == 0U) {
+    if (dst_samples == NULL || sample_count == 0U) {
         return 0U;
     }
 
     __disable_irq();
-    uint32_t count = (sample_pairs < uac_input_count) ? sample_pairs : uac_input_count;
+    uint32_t count = (sample_count < uac_input_count) ? sample_count : uac_input_count;
     for (uint32_t i = 0U; i < count; i++) {
-        dst_interleaved[(i * 2U)] = uac_input_ring[(uac_input_tail * 2U)];
-        dst_interleaved[(i * 2U) + 1U] = uac_input_ring[(uac_input_tail * 2U) + 1U];
-        uac_input_tail = (uac_input_tail + 1U) % UAC_RING_PAIRS;
+        dst_samples[i] = uac_input_ring[uac_input_tail];
+        uac_input_tail = (uac_input_tail + 1U) % UAC_RING_SAMPLES;
     }
     uac_input_count -= count;
     __enable_irq();
     return count;
 }
 
-uint32_t UAC_WriteOutputSamples(const int32_t *src_interleaved, uint32_t sample_pairs)
+uint32_t UAC_WriteOutputSamples(const int32_t *src_samples, uint32_t sample_count)
 {
-    if (src_interleaved == NULL || sample_pairs == 0U) {
+    if (src_samples == NULL || sample_count == 0U) {
         return 0U;
     }
 
     __disable_irq();
-    uint32_t free_pairs = UAC_RING_PAIRS - uac_output_count;
-    uint32_t count = (sample_pairs < free_pairs) ? sample_pairs : free_pairs;
+    uint32_t free_samples = UAC_RING_SAMPLES - uac_output_count;
+    uint32_t count = (sample_count < free_samples) ? sample_count : free_samples;
     for (uint32_t i = 0U; i < count; i++) {
-        uac_output_ring[(uac_output_head * 2U)] = src_interleaved[(i * 2U)];
-        uac_output_ring[(uac_output_head * 2U) + 1U] = src_interleaved[(i * 2U) + 1U];
-        uac_output_head = (uac_output_head + 1U) % UAC_RING_PAIRS;
+        uac_output_ring[uac_output_head] = src_samples[i];
+        uac_output_head = (uac_output_head + 1U) % UAC_RING_SAMPLES;
     }
     uac_output_count += count;
     __enable_irq();

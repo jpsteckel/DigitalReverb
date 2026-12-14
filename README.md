@@ -21,6 +21,9 @@ Where the delayed signal is multiplied by some gain and fed back into the main s
 
 To emulate that effect, we use multi-channel delays. Here, I am using 4 channels due to processing time constraints on the microprocessor. Each channel is delayed by a different number of samples.
 
+The DSP uses four internal FDN channels, but the firmware's USB Audio Class
+playback and capture streams are mono.
+
 ### Feedback Delay Network
 
 The different delay times selected are mutually prime numbers, so that their multiples overlap as little as possible.
@@ -57,7 +60,18 @@ My final addition to the reverb was a single-pole low-pass filter in the feedbac
 
 ## Implementing Analog Inputs
 
-To be continued... 12/10/2026
+The room-size control uses a linear potentiometer between 3.3 V and GND, with
+its wiper connected to PC2 (ADC3 channel 12). ADC3 is configured for 12-bit
+conversion, and TIM5 requests a measurement every 500 ms. The main loop averages
+16 conversions and maps the result to 33 room-size settings from 0.5x to 1x
+the base delay lengths. The delay buffers keep their original allocation; only
+their active lengths change, and their contents are cleared when the setting
+changes.
+
+For additional controls, read and smooth their ADC values at this slow rate,
+then publish mapped DSP parameters for the audio-processing loop. Give each
+control an intentional range and suitable deadband/quantization; avoid heap
+allocation or blocking peripheral work in the per-sample processing path.
 
 ## Thanks for checking this project out!
 

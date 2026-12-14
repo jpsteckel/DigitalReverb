@@ -36,12 +36,12 @@ def find_stm32_devices(keyword: str) -> tuple[int, int]:
 
         input_device = next(
             (idx for idx, dev in matching
-             if dev["hostapi"] == host_api and dev["max_input_channels"] >= 2),
+             if dev["hostapi"] == host_api and dev["max_input_channels"] >= 1),
             None,
         )
         output_device = next(
             (idx for idx, dev in matching
-             if dev["hostapi"] == host_api and dev["max_output_channels"] >= 2),
+             if dev["hostapi"] == host_api and dev["max_output_channels"] >= 1),
             None,
         )
         if input_device is not None and output_device is not None:
@@ -53,7 +53,7 @@ def find_stm32_devices(keyword: str) -> tuple[int, int]:
 
     if not device_pairs:
         print("Available audio devices:\n", devices)
-        raise RuntimeError(f"Could not find matching stereo input and output devices for '{keyword}'")
+        raise RuntimeError(f"Could not find matching mono input and output devices for '{keyword}'")
 
     host_api, _, input_device, output_device = min(device_pairs, key=lambda pair: pair[1])
     print(f"Using {host_apis[host_api]['name']} for the STM32 audio pair")
@@ -81,12 +81,10 @@ def load_wav_for_playback(wav_path: Path) -> np.ndarray:
     else:
         data = data.astype(np.float32)
 
-    if data.ndim == 1:
-        data = np.column_stack((data, data))
-    elif data.ndim == 2 and data.shape[1] == 1:
-        data = np.repeat(data, 2, axis=1)
-    elif data.ndim != 2 or data.shape[1] != 2:
-        raise ValueError("Input WAV must be mono or stereo")
+    if data.ndim == 2 and data.shape[1] > 0:
+        data = data.mean(axis=1)
+    elif data.ndim != 1:
+        raise ValueError("Input WAV must contain mono or multichannel audio")
 
     if not np.all(np.isfinite(data)):
         raise ValueError(f"WAV file contains non-finite samples: {wav_path}")
@@ -103,22 +101,47 @@ def load_wav_for_playback(wav_path: Path) -> np.ndarray:
     return np.clip(data, -1.0, 1.0).astype(np.float32, copy=False)
 
 
+def open_stm32_stream(input_dev_idx: int, output_dev_idx: int, callback) -> sd.Stream:
+    """Opens a 48 kHz mono duplex stream, falling back to WASAPI exclusive if shared mode fails."""
+    input_host_api = sd.query_hostapis()[sd.query_devices(input_dev_idx)["hostapi"]]["name"]
+    if "WASAPI" in input_host_api.upper():
+        extra_candidates = [
+            ("shared", sd.WasapiSettings(exclusive=False)),
+            ("exclusive", sd.WasapiSettings(exclusive=True)),
+        ]
+    else:
+        extra_candidates = [("default", None)]
+
+    last_error = None
+    for mode, extra_settings in extra_candidates:
+        try:
+            stream = sd.Stream(
+                device=(input_dev_idx, output_dev_idx),
+                samplerate=SAMPLE_RATE,
+                blocksize=BLOCK_SIZE,
+                latency="high",
+                dtype="float32",
+                channels=(1, 1),
+                extra_settings=extra_settings,
+                callback=callback,
+            )
+            if mode == "exclusive":
+                print("WASAPI shared mode failed; using WASAPI exclusive mode")
+            return stream
+        except sd.PortAudioError as exc:
+            last_error = exc
+    raise last_error
+
+
 def main():
     playback = load_wav_for_playback(wav_path)
     tail_frames = SAMPLE_RATE * TAIL_SECONDS
     transmit = np.concatenate(
-        (playback, np.zeros((tail_frames, 2), dtype=np.float32)),
-        axis=0,
+        (playback, np.zeros(tail_frames, dtype=np.float32)),
     )
     received = np.zeros_like(transmit)
     total_frames = len(transmit)
     input_dev_idx, output_dev_idx = find_stm32_devices(DEVICE_KEYWORD)
-    input_host_api = sd.query_hostapis()[sd.query_devices(input_dev_idx)["hostapi"]]["name"]
-    extra_settings = (
-        sd.WasapiSettings(exclusive=False)
-        if "WASAPI" in input_host_api.upper()
-        else None
-    )
 
     callback_status_counts = [0, 0]
     capture_done = threading.Event()
@@ -135,24 +158,15 @@ def main():
         count = min(frames, total_frames - frame_cursor)
         if count:
             tx = transmit[frame_cursor:frame_cursor + count]
-            rx = indata[:count]
-            outdata[:count] = tx
+            rx = indata[:count, 0]
+            outdata[:count, 0] = tx
             received[frame_cursor:frame_cursor + count] = rx
             frame_cursor += count
 
         if frame_cursor >= total_frames:
             capture_done.set()
 
-    with sd.Stream(
-        device=(input_dev_idx, output_dev_idx),
-        samplerate=SAMPLE_RATE,
-        blocksize=BLOCK_SIZE,
-        latency="high",
-        dtype="float32",
-        channels=(2, 2),
-        extra_settings=extra_settings,
-        callback=audio_callback,
-    ):
+    with open_stm32_stream(input_dev_idx, output_dev_idx, audio_callback):
         timeout = (total_frames / SAMPLE_RATE) + 30.0
         if not capture_done.wait(timeout=timeout):
             raise RuntimeError("Audio capture did not finish; check the selected UAC devices")

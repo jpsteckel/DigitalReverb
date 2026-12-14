@@ -14,7 +14,7 @@ WAV_FILE = None                      # Set to "dry_guitar.wav" to loop a guitar 
 
 PLOT_SAMPLES = int(SAMPLE_RATE * PLOT_WINDOW_MS / 1000)
 
-rx_buffer = np.zeros((PLOT_SAMPLES, 2), dtype=np.float32)
+rx_buffer = np.zeros(PLOT_SAMPLES, dtype=np.float32)
 
 
 def find_stm32_devices(keyword: str) -> tuple[int, int]:
@@ -35,12 +35,12 @@ def find_stm32_devices(keyword: str) -> tuple[int, int]:
 
         input_device = next(
             (idx for idx, dev in matching
-             if dev["hostapi"] == host_api and dev["max_input_channels"] >= 2),
+             if dev["hostapi"] == host_api and dev["max_input_channels"] >= 1),
             None,
         )
         output_device = next(
             (idx for idx, dev in matching
-             if dev["hostapi"] == host_api and dev["max_output_channels"] >= 2),
+             if dev["hostapi"] == host_api and dev["max_output_channels"] >= 1),
             None,
         )
         if input_device is not None and output_device is not None:
@@ -52,7 +52,7 @@ def find_stm32_devices(keyword: str) -> tuple[int, int]:
 
     if not device_pairs:
         print("Available audio devices:\n", devices)
-        raise RuntimeError(f"Could not find matching stereo input and output devices for '{keyword}'")
+        raise RuntimeError(f"Could not find matching mono input and output devices for '{keyword}'")
 
     host_api, _, input_device, output_device = min(device_pairs, key=lambda pair: pair[1])
     print(f"Using {host_apis[host_api]['name']} for the STM32 audio pair")
@@ -62,7 +62,7 @@ def find_stm32_devices(keyword: str) -> tuple[int, int]:
 
 
 class SignalGenerator:
-    """Provides either a looping stereo WAV file or a continuous test tone."""
+    """Provides either a looping mono WAV file or a continuous test tone."""
     def __init__(self, wav_path: str | None, fs: int):
         self.phase = 0
         self.wav_data = None
@@ -73,8 +73,10 @@ class SignalGenerator:
             # Normalize integer WAV to float32 [-1.0, 1.0]
             if np.issubdtype(data.dtype, np.integer):
                 data = data.astype(np.float32) / np.iinfo(data.dtype).max
-            if data.ndim == 1:
-                data = np.column_stack((data, data))  # Convert mono DI guitar to dual-mono stereo
+            if data.ndim == 2 and data.shape[1] > 0:
+                data = data.mean(axis=1)
+            elif data.ndim != 1:
+                raise ValueError("WAV file must contain mono or multichannel audio")
             self.wav_data = data
 
     def next_block(self, frames: int) -> np.ndarray:
@@ -87,18 +89,44 @@ class SignalGenerator:
         t = (self.phase + np.arange(frames)) / SAMPLE_RATE
         self.phase += frames
         sig = 0.25 * np.sin(2.0 * np.pi * 440.0 * t)
-        return np.column_stack((sig, sig)).astype(np.float32)
+        return sig.astype(np.float32)
+
+
+def open_stm32_stream(input_dev_idx: int, output_dev_idx: int, callback) -> sd.Stream:
+    """Opens a 48 kHz mono duplex stream, falling back to WASAPI exclusive if shared mode fails."""
+    input_host_api = sd.query_hostapis()[sd.query_devices(input_dev_idx)["hostapi"]]["name"]
+    if "WASAPI" in input_host_api.upper():
+        extra_candidates = [
+            ("shared", sd.WasapiSettings(exclusive=False)),
+            ("exclusive", sd.WasapiSettings(exclusive=True)),
+        ]
+    else:
+        extra_candidates = [("default", None)]
+
+    last_error = None
+    for mode, extra_settings in extra_candidates:
+        try:
+            stream = sd.Stream(
+                device=(input_dev_idx, output_dev_idx),
+                samplerate=SAMPLE_RATE,
+                blocksize=BLOCK_SIZE,
+                latency="high",
+                dtype="float32",
+                channels=(1, 1),
+                extra_settings=extra_settings,
+                callback=callback,
+            )
+            if mode == "exclusive":
+                print("WASAPI shared mode failed; using WASAPI exclusive mode")
+            return stream
+        except sd.PortAudioError as exc:
+            last_error = exc
+    raise last_error
 
 
 def main():
     input_dev_idx, output_dev_idx = find_stm32_devices(DEVICE_KEYWORD)
     source = SignalGenerator(WAV_FILE, SAMPLE_RATE)
-    input_host_api = sd.query_hostapis()[sd.query_devices(input_dev_idx)["hostapi"]]["name"]
-    extra_settings = (
-        sd.WasapiSettings(exclusive=False)
-        if "WASAPI" in input_host_api.upper()
-        else None
-    )
 
     # Lock-free queue passing (tx_block, rx_block) from real-time audio thread to GUI thread
     plot_queue: queue.Queue[tuple[np.ndarray, np.ndarray]] = queue.Queue(maxsize=32)
@@ -112,10 +140,10 @@ def main():
 
         # 1. Generate dry samples to send to STM32 (USB OUT)
         tx = source.next_block(frames)
-        outdata[:] = tx
+        outdata[:, 0] = tx
 
         # 2. Capture wet samples returned from STM32 (USB IN)
-        rx = indata.copy()
+        rx = indata[:, 0].copy()
         n = min(frames, len(rx_buffer))
         rx_buffer[:-n] = rx_buffer[n:]
         rx_buffer[-n:] = rx[-n:]
@@ -130,39 +158,31 @@ def main():
         if status.output_underflow:
             callback_status_counts[1] += 1
 
-        outdata[:] = rx_buffer[-frames:]
+        outdata[:, 0] = rx_buffer[-frames:]
 
     # Rolling display buffers
-    tx_ring = np.zeros((PLOT_SAMPLES, 2), dtype=np.float32)
-    rx_ring = np.zeros((PLOT_SAMPLES, 2), dtype=np.float32)
+    tx_ring = np.zeros(PLOT_SAMPLES, dtype=np.float32)
+    rx_ring = np.zeros(PLOT_SAMPLES, dtype=np.float32)
     time_axis_ms = np.linspace(-PLOT_WINDOW_MS, 0, PLOT_SAMPLES)
 
-    # Set up Matplotlib 2x2 stereo grid (Top: Dry Sent to STM32, Bottom: Wet Received from STM32)
+    # Plot dry mono audio sent to the STM32 and wet mono audio returned from it.
     plt.style.use("dark_background")
-    fig, axes = plt.subplots(2, 2, figsize=(12, 6), sharex=True, sharey=True)
-    fig.suptitle(f"STM32 UAC 1.0 HIL Scope ({SAMPLE_RATE} Hz, 24-bit Stereo)", fontsize=13)
+    fig, axes = plt.subplots(2, 1, figsize=(12, 6), sharex=True, sharey=True)
+    fig.suptitle(f"STM32 UAC 1.0 HIL Scope ({SAMPLE_RATE} Hz, 24-bit Mono)", fontsize=13)
 
-    titles = [
-        ["TX Left (Dry -> STM32)", "TX Right (Dry -> STM32)"],
-        ["RX Left (Wet <- STM32)", "RX Right (Wet <- STM32)"],
-    ]
-    colors = [["#38bdf8", "#38bdf8"], ["#4ade80", "#f472b6"]]
+    titles = ["TX Mono (Dry -> STM32)", "RX Mono (Wet <- STM32)"]
+    colors = ["#38bdf8", "#4ade80"]
     lines = []
 
-    for r in range(2):
-        row_lines = []
-        for c in range(2):
-            ax = axes[r, c]
-            ax.set_title(titles[r][c], fontsize=10)
-            ax.set_ylim(-1.05, 1.05)
-            ax.grid(True, alpha=0.25)
-            if r == 1:
-                ax.set_xlabel("Time (ms)")
-            if c == 0:
-                ax.set_ylabel("Amplitude")
-            (line,) = ax.plot(time_axis_ms, np.zeros(PLOT_SAMPLES), color=colors[r][c], lw=1.0)
-            row_lines.append(line)
-        lines.append(row_lines)
+    for row, ax in enumerate(axes):
+        ax.set_title(titles[row], fontsize=10)
+        ax.set_ylim(-1.05, 1.05)
+        ax.grid(True, alpha=0.25)
+        if row == 1:
+            ax.set_xlabel("Time (ms)")
+        ax.set_ylabel("Amplitude")
+        (line,) = ax.plot(time_axis_ms, np.zeros(PLOT_SAMPLES), color=colors[row], lw=1.0)
+        lines.append(line)
 
     def update_plot(_frame):
         nonlocal tx_ring, rx_ring
@@ -181,34 +201,23 @@ def main():
             if n == 0:
                 continue
 
-            tx_ring = np.roll(tx_ring, -n, axis=0)
-            rx_ring = np.roll(rx_ring, -n, axis=0)
+            tx_ring = np.roll(tx_ring, -n)
+            rx_ring = np.roll(rx_ring, -n)
             tx_ring[-n:] = tx_blk
             rx_ring[-n:] = rx_blk
 
-        lines[0][0].set_ydata(tx_ring[:, 0])
-        lines[0][1].set_ydata(tx_ring[:, 1])
-        lines[1][0].set_ydata(rx_ring[:, 0])
-        lines[1][1].set_ydata(rx_ring[:, 1])
+        lines[0].set_ydata(tx_ring)
+        lines[1].set_ydata(rx_ring)
         if any(callback_status_counts):
             fig.suptitle(
-                f"STM32 UAC 1.0 HIL Scope ({SAMPLE_RATE} Hz, 24-bit Stereo) - "
+                f"STM32 UAC 1.0 HIL Scope ({SAMPLE_RATE} Hz, 24-bit Mono) - "
                 f"input overflows: {callback_status_counts[0]}, "
                 f"output underflows: {callback_status_counts[1]}"
             )
-        return [lines[0][0], lines[0][1], lines[1][0], lines[1][1]]
+        return lines
 
     # Open 24-bit full-duplex stream (PortAudio packs float32 [-1, 1] into 24-bit PCM automatically)
-    with sd.Stream(
-        device=(input_dev_idx, output_dev_idx),
-        samplerate=SAMPLE_RATE,
-        blocksize=BLOCK_SIZE,
-        latency="high",
-        dtype="float32",
-        channels=(2, 2),
-        extra_settings=extra_settings,
-        callback=audio_callback,
-    ):
+    with open_stm32_stream(input_dev_idx, output_dev_idx, audio_callback):
         # Keep the speaker stream running alongside the STM32 stream. The output
         # stream is automatically started by its context manager.
         with sd.OutputStream(
@@ -217,7 +226,7 @@ def main():
             blocksize=BLOCK_SIZE,
             latency="high",
             dtype="float32",
-            channels=2,
+            channels=1,
             callback=out_audio_callback,
         ):
             ani = FuncAnimation(fig, update_plot, interval=50, blit=True, cache_frame_data=False)
